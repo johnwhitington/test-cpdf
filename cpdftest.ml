@@ -395,6 +395,12 @@ let tests =
    "-redact-apply", ("", "-redact-apply -recrypt -decrypt-force");
    "-redact-apply-type", ("", "-redact-apply-type /Square-recrypt -decrypt-force");
    "-redact", ("-redact -process-struct-trees", "1");
+   "-remove-search-index", ("-remove-search-index", "");
+   "-ocg-remove", ("-ocg-remove", "");
+   "-remove-marked-content", ("-remove-marked-content", "");
+   "-remove-acroform", ("-remove-acroform", "");
+   "-flatten-annotations", ("-flatten-annotations", "");
+   "-only-invisible", ("-remove-all-text -only-invisible", "");
    (* Specials, for internal testing *)
    "-dup", ("", "5DUP");
    "-page-content", ("-page-content", "1");
