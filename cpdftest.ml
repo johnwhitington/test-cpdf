@@ -401,6 +401,7 @@ let tests =
    "-remove-acroform", ("-remove-acroform", "");
    "-flatten-annotations", ("-flatten-annotations", "");
    "-only-invisible", ("-remove-all-text -only-invisible", "");
+   "-sanitize", ("-sanitize -recrypt", "");
    (* Specials, for internal testing *)
    "-dup", ("", "5DUP");
    "-page-content", ("-page-content", "1");
