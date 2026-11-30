@@ -9,9 +9,27 @@ let destination = ref (match Sys.getenv_opt "CPDFTEST_DEST" with Some x -> x | N
 
 let command_and_print s = (*Printf.printf "%s%!" s;*) Sys.command s
 
+let current_test = ref ""
+
+let failures = ref []
+
 let command c =
   print_endline c;
-  command_and_print c
+  let r = command_and_print c in
+    if r <> 0 then failures := (!current_test, c, r) :: !failures;
+    r
+
+let print_failure_summary () =
+  let fs = List.rev !failures in
+    Printf.printf "\n\n%s\nFAILURE SUMMARY\n%s\n" (String.make 80 '=') (String.make 80 '=');
+    if fs = [] then print_string "No failures.\n" else
+      begin
+        List.iter
+          (fun (t, c, r) -> Printf.printf "[%s] exit code %i: %s\n" t r c)
+          fs;
+        Printf.printf "\n%i command(s) failed.\n" (List.length fs)
+      end;
+    flush stdout
 
 let strip_name s = implode (dropwhile (neq ' ') (explode s))
 
@@ -676,6 +694,7 @@ let test_roundtrip_ocg_replace todo =
     (get_files todo)
 
 let go src dest testname number =
+  current_test := testname;
   source := src;
   destination := dest;
   let todo =
@@ -728,7 +747,7 @@ let singletest name number =
     go !source dir name number
 
 let _ =
-  match Sys.argv with
+  begin match Sys.argv with
   | [|_; n|] -> alltests n
   | [|_; "-cpdf"; cpdfname; n|] ->
       exec := cpdfname; alltests n
@@ -744,3 +763,5 @@ let _ =
      print_string "Available tests are:\n";
      iter (fun (t, _) -> print_string t; print_newline ()) tests; 
      exit 2
+  end;
+  print_failure_summary ()
