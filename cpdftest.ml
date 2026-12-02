@@ -411,7 +411,7 @@ let tests =
    "-redact-inspect", ("", "-redact-shape '-1000000 -1000000 2000000 20000000' -redact-vectors remove,touches -redact-images remove,touches -redact-inline-images remove,touches -redact-annotations remove,touches -outline -recrypt -decrypt-force AND -decompress -no-preserve-objstm");
    "-redact-inspect-show", ("", "-decompress AND -extract-stream 'P1/Contents/[0]' -stdout");
    "-redact-apply", ("", "-redact-apply -recrypt -decrypt-force");
-   "-redact-apply-type", ("", "-redact-apply-type /Square-recrypt -decrypt-force");
+   "-redact-apply-type", ("", "-redact-apply-type /Square -recrypt -decrypt-force");
    "-redact", ("-redact -process-struct-trees", "1");
    "-remove-search-index", ("-remove-search-index", "");
    "-ocg-remove", ("-ocg-remove", "");
