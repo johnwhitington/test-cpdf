@@ -3,35 +3,155 @@ open Pdfutil
 
 let loud = true
 
-let source = ref (match Sys.getenv_opt "CPDFTEST_SOURCE" with Some x -> x | None -> "PDFTests")
+(* Per-domain mutable state. Each new domain starts with a copy of its parent's
+   value, so state set before a parallel section is seen by the workers. *)
+let dls_ref v = Domain.DLS.new_key ~split_from_parent:Fun.id (fun () -> v)
+let get = Domain.DLS.get
+let set = Domain.DLS.set
+
+let source = dls_ref (match Sys.getenv_opt "CPDFTEST_SOURCE" with Some x -> x | None -> "PDFTests")
 
 (* Root folder for all results. Set CPDFTEST_DEST to put it elsewhere. *)
 let results_root =
   match Sys.getenv_opt "CPDFTEST_DEST" with Some x when x <> "" -> x | _ -> "PDFResults"
 
-let destination = ref results_root
+let destination = dls_ref results_root
 
-let command_and_print s = (*Printf.printf "%s%!" s;*) Sys.command s
+let current_test = dls_ref ""
 
-let current_test = ref ""
+(* Number of parallel jobs. Set CPDFTEST_JOBS to override; 1 = sequential. *)
+let jobs =
+  let n =
+    match Sys.getenv_opt "CPDFTEST_JOBS" with
+    | Some s -> (try int_of_string s with _ -> 1)
+    | None -> Domain.recommended_domain_count ()
+  in
+    max 1 (min n 120)
 
+(* Failures, newest first. Only ever touched by the main domain. *)
 let failures = ref []
+
+(* When running as a parallel task, all output (ours and that of the commands
+   we run) is captured into a context, and replayed in order by the main
+   domain once the task is complete. *)
+type chunk = Out of string | Err of string
+
+type ctx =
+  {mutable chunks : chunk list; (* newest first *)
+   mutable fails : (string * string * int) list} (* newest first *)
+
+let ctx_key : ctx option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+
+let emit s =
+  match get ctx_key with
+  | None -> Stdlib.print_string s
+  | Some c -> c.chunks <- Out s :: c.chunks
+
+let print_string = emit
+let print_endline s = emit s; emit "\n"; if get ctx_key = None then flush stdout
+let print_newline () = print_endline ""
+let printf fmt = Printf.ksprintf emit fmt
+
+let replay ctx =
+  List.iter
+    (function Out s -> Stdlib.print_string s | Err s -> flush stdout; prerr_string s; flush stderr)
+    (List.rev ctx.chunks);
+  flush stdout;
+  failures := ctx.fails @ !failures
+
+let read_and_remove f =
+  let s = In_channel.with_open_bin f In_channel.input_all in
+    (try Sys.remove f with _ -> ());
+    s
+
+(* Run a shell command with the given stdout / stderr. We don't use
+   Sys.command, since macOS's system() holds a global lock for the duration of
+   the child, serialising all parallel commands. *)
+let shell_command c out err =
+  let pid = Unix.create_process "/bin/sh" [|"/bin/sh"; "-c"; c|] Unix.stdin out err in
+  let rec wait () =
+    try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR, _, _) -> wait ()
+  in
+    match wait () with Unix.WEXITED n -> n | _ -> 255
+
+let command_and_print c =
+  match get ctx_key with
+  | None -> Sys.command c
+  | Some ctx ->
+      let o = Filename.temp_file "cpdftest" ".out" in
+      let e = Filename.temp_file "cpdftest" ".err" in
+      let r =
+        let fo = Unix.openfile o [Unix.O_WRONLY; Unix.O_TRUNC; Unix.O_CLOEXEC] 0o600 in
+        let fe = Unix.openfile e [Unix.O_WRONLY; Unix.O_TRUNC; Unix.O_CLOEXEC] 0o600 in
+          Fun.protect
+            ~finally:(fun () -> Unix.close fo; Unix.close fe)
+            (fun () -> shell_command c fo fe)
+      in
+      let os = read_and_remove o and es = read_and_remove e in
+        if os <> "" then ctx.chunks <- Out os :: ctx.chunks;
+        if es <> "" then ctx.chunks <- Err es :: ctx.chunks;
+        r
 
 let command c =
   print_endline c;
   let r = command_and_print c in
-    if r <> 0 then failures := (!current_test, c, r) :: !failures;
+    if r <> 0 then
+      begin
+        let f = (get current_test, c, r) in
+          match get ctx_key with
+          | None -> failures := f :: !failures
+          | Some ctx -> ctx.fails <- f :: ctx.fails
+      end;
     r
+
+(* Map [f] over [xs] using [jobs] worker domains. Output from each task is
+   captured and printed in the original order as soon as it, and all tasks
+   before it, are complete. If already inside a task, runs sequentially. *)
+let parallel_map f xs =
+  if jobs <= 1 || get ctx_key <> None then List.map f xs else
+  let tasks = Array.of_list xs in
+  let n = Array.length tasks in
+  let results = Array.make n None in
+  let next = Atomic.make 0 in
+  let m = Mutex.create () and cond = Condition.create () in
+  let rec worker () =
+    let i = Atomic.fetch_and_add next 1 in
+      if i < n then
+        begin
+          let ctx = {chunks = []; fails = []} in
+            set ctx_key (Some ctx);
+            let r = try Ok (f tasks.(i)) with e -> Error e in
+              set ctx_key None;
+              Mutex.protect m (fun () -> results.(i) <- Some (ctx, r); Condition.broadcast cond);
+              worker ()
+        end
+  in
+  let domains = List.init (min jobs n) (fun _ -> Domain.spawn worker) in
+  let out = Array.make n None in
+    for i = 0 to n - 1 do
+      let ctx, r =
+        Mutex.protect m
+          (fun () ->
+             let rec wait () =
+               match results.(i) with Some x -> x | None -> Condition.wait cond m; wait ()
+             in
+               wait ())
+      in
+        replay ctx;
+        out.(i) <- Some r
+    done;
+    List.iter Domain.join domains;
+    List.map (function Some (Ok v) -> v | Some (Error e) -> raise e | None -> assert false) (Array.to_list out)
 
 let print_failure_summary () =
   let fs = List.rev !failures in
-    Printf.printf "\n\n%s\nFAILURE SUMMARY\n%s\n" (String.make 80 '=') (String.make 80 '=');
+    printf "\n\n%s\nFAILURE SUMMARY\n%s\n" (String.make 80 '=') (String.make 80 '=');
     if fs = [] then print_string "No failures.\n" else
       begin
         List.iter
-          (fun (t, c, r) -> Printf.printf "[%s] exit code %i: %s\n" t r c)
+          (fun (t, c, r) -> printf "[%s] exit code %i: %s\n" t r c)
           fs;
-        Printf.printf "\n%i command(s) failed.\n" (List.length fs)
+        printf "\n%i command(s) failed.\n" (List.length fs)
       end;
     flush stdout
 
@@ -39,15 +159,15 @@ let strip_name s = implode (dropwhile (neq ' ') (explode s))
 
 (* Do a single test, returning the name / exit code pair. *)
 let test executable range prename postname name =
-  Printf.printf "TEST pre=%s, post=%s\n%!" prename postname;
+  printf "TEST pre=%s, post=%s\n%!" prename postname;
   let command_line =
-    executable ^ " " (*^ " -debug-stderr-to-stdout "*) ^ prename ^ " \"" ^ name ^ "\" " ^ range ^ (if String.starts_with ~prefix:"-extract-images" name || String.starts_with ~prefix:"-extract-font" name then "" else " -o " ^ postname)
+    executable ^ " " (*^ " -debug-stderr-to-stdout "*) ^ prename ^ " \"" ^ name ^ "\" " ^ range ^ " -o " ^ postname
   in
     if loud then (print_string (strip_name command_line); print_newline ());
     let f, r = name, command command_line in
       if r > 0 && prename = "-squeeze" then
         begin
-          Printf.printf "Copying failed file %s to %s\n" name postname;
+          printf "Copying failed file %s to %s\n" name postname;
           ignore (command ("cp " ^ "\"" ^ name ^ "\"" ^ " " ^ postname));
         end;
       (f, r)
@@ -73,7 +193,7 @@ let ispdf s =
   | _ -> false
 
 let exec = if Sys.os_type = "Unix" then ref "cpdf" else ref "cpdf.exe"
-and out leaf = "\"" ^ !destination ^ "/" ^ leaf ^ "\""
+and out leaf = "\"" ^ get destination ^ "/" ^ leaf ^ "\""
 
 (* Read and write *)
 let tests =
@@ -446,25 +566,25 @@ let tests =
 
 (* Do the test *)
 let testit (s, range) todo =
-  let files = dir_listing !source in
+  let files = dir_listing (get source) in
     let files =
-      map (fun f -> (!source ^ "/") ^ f, f) (keep ispdf files)
+      map (fun f -> (get source ^ "/") ^ f, f) (keep ispdf files)
     in
     let files = if todo < max_int then take files todo else files in
       let results =
-        map
+        parallel_map
           (fun (file, leaf) ->
             if loud then
               begin
                 print_newline ();
-                Printf.printf "==== Testing file %s\n" file;
+                printf "==== Testing file %s\n" file;
                 flush stdout
               end;
             test !exec range s (out leaf) file)
           files
       in
           begin
-            Printf.printf "\n\nResults:\n";
+            printf "\n\nResults:\n";
             print_string line;
             iter
               (fun (f, r) ->
@@ -476,13 +596,13 @@ let testit (s, range) todo =
               results
           end;
         let successes = length (keep (fun (_, r) -> r = 0) results) in
-          Printf.printf "\n\nTests Completed: %i succeeded, %i failed.\n"
+          printf "\n\nTests Completed: %i succeeded, %i failed.\n"
             successes (length results - successes)
 
 let test_merge collate todo =
-  let files = dir_listing !source in
+  let files = dir_listing (get source) in
     let files =
-      map (fun f -> "\"" ^ (!source ^ "/") ^ f ^ "\"", f) (keep ispdf files)
+      map (fun f -> "\"" ^ (get source ^ "/") ^ f ^ "\"", f) (keep ispdf files)
     in
       let files = if todo < max_int then take files todo else files in
         let filenames =
@@ -493,30 +613,30 @@ let test_merge collate todo =
         | 1 -> " -collate "
         | n -> " -collate-n " ^ string_of_int n ^ " "
         in
-          let line = !exec ^ collate ^ " -decrypt-force -merge -merge-add-bookmarks -merge-add-bookmarks-use-titles -retain-numbering " ^ filenames ^ " -o \"" ^ !destination ^ "/merged.pdf\"" in
+          let line = !exec ^ collate ^ " -decrypt-force -merge -merge-add-bookmarks -merge-add-bookmarks-use-titles -retain-numbering " ^ filenames ^ " -o \"" ^ get destination ^ "/merged.pdf\"" in
             print_string (line ^ "\n");
             flush stderr;
             ignore (command line)
 
 (* Copy each file to temp, then merge with itself. *)
 let self_merge todo =
-  let files = dir_listing !source in
+  let files = dir_listing (get source) in
     let files =
-      map (fun f -> "\"" ^ (!source ^ "/") ^ f ^ "\"", f) (keep ispdf files)
+      map (fun f -> "\"" ^ (get source ^ "/") ^ f ^ "\"", f) (keep ispdf files)
     in
       let fs, fs2 = split (if todo < max_int then take files todo else files) in
         iter2
           (fun f f2 ->
              let line = "cp " ^ f ^ " temp.pdf" in
               ignore (command line);
-             let line = !exec ^ " -merge -process-struct-trees -decrypt-force temp.pdf " ^ f ^ " -o " ^ "\"" ^ !destination ^ "/" ^ f2 ^ "\"" in
+             let line = !exec ^ " -merge -process-struct-trees -decrypt-force temp.pdf " ^ f ^ " -o " ^ "\"" ^ get destination ^ "/" ^ f2 ^ "\"" in
                print_string (line ^ "\n");
                flush stderr;
                ignore (command line))
           fs fs2
 
 let prepare_custom fn todo =
-  let files = dir_listing !source in
+  let files = dir_listing (get source) in
     let files =
       map (fun f -> f, f) (keep ispdf files)
     in
@@ -525,10 +645,10 @@ let prepare_custom fn todo =
 
 (* Here, todo is the name of the file to test splitting. *)
 let test_split_inner todo =
-  begin try Unix.mkdir (!destination ^ "/" ^ todo ^ ".split") 0o777 with _ -> () end;
+  begin try Unix.mkdir (get destination ^ "/" ^ todo ^ ".split") 0o777 with _ -> () end;
   let line =
-    !exec ^ " -split " ^ "\"" ^ !source ^ "/" ^ todo ^ "\"" ^ " -chunk 2 -o " ^
-    "\"" ^ !destination ^ "/" ^ todo ^ ".split/%%%.pdf" ^ "\""
+    !exec ^ " -split " ^ "\"" ^ get source ^ "/" ^ todo ^ "\"" ^ " -chunk 2 -o " ^
+    "\"" ^ get destination ^ "/" ^ todo ^ ".split/%%%.pdf" ^ "\""
   in
     print_string (line ^ "\n");
     flush stderr;
@@ -538,10 +658,10 @@ let test_split =
   prepare_custom test_split_inner
 
 let test_split_bookmarks_inner todo =
-  begin try Unix.mkdir (!destination ^ "/" ^ todo ^ ".splitbookmarks") 0o777 with _ -> () end;
+  begin try Unix.mkdir (get destination ^ "/" ^ todo ^ ".splitbookmarks") 0o777 with _ -> () end;
   let line =
-    !exec ^ " -split-bookmarks 0 " ^ "\"" ^ !source ^ "/" ^ todo ^ "\"" ^ " -o " ^
-    "\"" ^ !destination ^ "/" ^ todo ^ ".splitbookmarks/@b10@%%%.pdf" ^ "\""
+    !exec ^ " -split-bookmarks 0 " ^ "\"" ^ get source ^ "/" ^ todo ^ "\"" ^ " -o " ^
+    "\"" ^ get destination ^ "/" ^ todo ^ ".splitbookmarks/@b10@%%%.pdf" ^ "\""
   in
     print_string (line ^ "\n");
     flush stderr;
@@ -551,10 +671,10 @@ let test_split_bookmarks =
   prepare_custom test_split_bookmarks_inner
 
 let test_extract_all_metadata_inner todo =
-  begin try Unix.mkdir (!destination ^ "/" ^ todo ^ ".extractallmetadata") 0o777 with _ -> () end;
+  begin try Unix.mkdir (get destination ^ "/" ^ todo ^ ".extractallmetadata") 0o777 with _ -> () end;
   let line =
-    !exec ^ " -extract-all-metadata " ^ "\"" ^ !source ^ "/" ^ todo ^ "\"" ^ " -o " ^
-    "\"" ^ !destination ^ "/" ^ todo ^ ".extractallmetadata" ^ "\""
+    !exec ^ " -extract-all-metadata " ^ "\"" ^ get source ^ "/" ^ todo ^ "\"" ^ " -o " ^
+    "\"" ^ get destination ^ "/" ^ todo ^ ".extractallmetadata" ^ "\""
   in
     print_string (line ^ "\n");
     flush stderr;
@@ -563,10 +683,10 @@ let test_extract_all_metadata_inner todo =
 let test_extract_all_metadata = prepare_custom test_extract_all_metadata_inner
 
 let test_output_image_inner todo =
-  begin try Unix.mkdir (!destination ^ "/" ^ todo ^ ".outputimage") 0o777 with _ -> () end;
+  begin try Unix.mkdir (get destination ^ "/" ^ todo ^ ".outputimage") 0o777 with _ -> () end;
   let line =
-    !exec ^ " -output-image " ^ "\"" ^ !source ^ "/" ^ todo ^ "\"" ^ " 1 -o " ^
-    "\"" ^ !destination ^ "/" ^ todo ^ ".outputimage%%%.png" ^ "\""
+    !exec ^ " -output-image " ^ "\"" ^ get source ^ "/" ^ todo ^ "\"" ^ " 1 -o " ^
+    "\"" ^ get destination ^ "/" ^ todo ^ ".outputimage%%%.png" ^ "\""
   in
     print_string (line ^ "\n");
     flush stderr;
@@ -576,9 +696,9 @@ let test_output_image =
   prepare_custom test_output_image_inner
 
 let get_files todo =
-  let files = dir_listing !source in
+  let files = dir_listing (get source) in
     let files =
-      map (fun f -> !source ^ "/" ^ f, f) (keep ispdf files)
+      map (fun f -> get source ^ "/" ^ f, f) (keep ispdf files)
     in
       if todo < max_int then take files todo else files
 
@@ -588,8 +708,8 @@ let test_roundtrip_bookmarks json todo =
   let files = get_files todo in
     iter
       (function (filename, f) ->
-         Printf.printf "Processing file %s\n" filename;
-         Printf.printf "========================================================================\n";
+         printf "Processing file %s\n" filename;
+         printf "========================================================================\n";
          flush stdout;
          (* List its bookmarks to file. *)
          ignore (command (!exec ^ " -utf8 -gs gs -gs-malformed " ^ lst ^ Filename.quote filename ^ " >bar"));
@@ -605,33 +725,33 @@ let test_roundtrip_bookmarks json todo =
 (* Use the results from the jsonroundtripjson directory, and convert them to PDFs
    and write to the jsonroundtrip directory, then do it again to the second directory. *)
 let test_roundtrip_json parse_content utf8 todo =
-  Printf.printf "beginning of test_roundtrip_json\n";
+  printf "beginning of test_roundtrip_json\n";
   begin try Unix.mkdir (results_root ^ "/" ^ "jsonroundtrip") 0o777 with _ -> () end;
   begin try Unix.mkdir (results_root ^ "/" ^ "jsonroundtripjson") 0o777 with _ -> () end;
   begin try Unix.mkdir (results_root ^ "/" ^ "second") 0o777 with _ -> () end;
   let files = get_files todo in
     iter
       (function (filename, f) ->
-         Printf.printf "JSON Round trip: processing file %s\n" filename;
-         Printf.printf "========================================================================\n";
+         printf "JSON Round trip: processing file %s\n" filename;
+         printf "========================================================================\n";
          flush stdout;
          (* Output the JSON. *)
          let cmd = !exec ^ " " ^ (if utf8 then "-utf8" else "") ^ " -output-json -o \"" ^ results_root ^ "/jsonroundtripjson" ^ "/" ^ f ^ ".json\" " ^ Filename.quote filename ^ (if parse_content then " -output-json-parse-content-streams" else "")
          in
-         Printf.printf "cmd: %s\n" cmd;
+         printf "cmd: %s\n" cmd;
          ignore (command cmd);
          (* Read back in to a PDF *)
-         Printf.printf "(Reading back in...)\n%!";
+         printf "(Reading back in...)\n%!";
          let cmd =
            !exec ^ " -j \"" ^ results_root ^ "/jsonroundtripjson/" ^ f ^ ".json\" -o \"" ^ results_root ^ "/jsonroundtrip/" ^ f ^ "\""
          in
-         Printf.printf "cmd: %s\n" cmd;
+         printf "cmd: %s\n" cmd;
          ignore (command cmd);
          (* Output again... *)
-         Printf.printf "(Second try...)\n%!";
+         printf "(Second try...)\n%!";
          let cmd = !exec ^ " " ^ (if utf8 then "-utf8" else "") ^ " -output-json -o \"" ^ results_root ^ "/second" ^ "/" ^ f ^ ".json\" " ^ (Filename.quote (results_root ^ "/jsonroundtrip/" ^ f)) ^ (if parse_content then " -output-json-parse-content-streams" else "")
          in
-         Printf.printf "cmd: %s\n" cmd;
+         printf "cmd: %s\n" cmd;
          ignore (command cmd);
        )
       files
@@ -642,8 +762,8 @@ let test_roundtrip_annotations todo =
   let files = get_files todo in
     iter
       (function (filename, f) ->
-         Printf.printf "Processing file %s\n" filename;
-         Printf.printf "========================================================================\n";
+         printf "Processing file %s\n" filename;
+         printf "========================================================================\n";
          flush stdout;
          (* Save annotations to bar *)
          ignore (command (!exec ^ " -list-annotations-json 'PDFTests/" ^ f ^ "' >bar"));
@@ -659,8 +779,8 @@ let test_roundtrip_struct_tree todo =
   let files = get_files todo in
     iter
       (function (filename, f) ->
-         Printf.printf "Processing file %s\n" filename;
-         Printf.printf "========================================================================\n";
+         printf "Processing file %s\n" filename;
+         printf "========================================================================\n";
          flush stdout;
          (* Save structure to out.json *)
          ignore (command (!exec ^ " -extract-struct-tree 'PDFTests/" ^ f ^ "' -o out.json"));
@@ -673,23 +793,23 @@ let test_update todo =
   let files = get_files todo in
     iter
       (function (filename, f) ->
-         Printf.printf "Processing file %s\n" filename;
-         Printf.printf "========================================================================\n";
+         printf "Processing file %s\n" filename;
+         printf "========================================================================\n";
          flush stdout;
          (* Copy to output directory *)
          let a = command ("cp 'PDFTests/" ^ f ^ "' '" ^ results_root ^ "/update/" ^ f ^ "'") in
-           Printf.printf "cp exit code %i\n" a;
+           printf "cp exit code %i\n" a;
          (* Update in place in output directory. *)
          let b = command (!exec ^ " '" ^ results_root ^ "/update/" ^ f ^ "' -rotate 90 -recrypt -update " ^ " -o " ^ " '" ^ results_root ^ "/update/" ^ f ^ "'") in
-           Printf.printf "cpdf exit code %i\n" b)
+           printf "cpdf exit code %i\n" b)
       files
 
 let test_roundtrip_ocg_replace todo =
   begin try Unix.mkdir (results_root ^ "/" ^ "replaceocg") 0o777 with _ -> () end;
   iter
     (function (filename, f) ->
-       Printf.printf "Processing file %s\n" filename;
-       Printf.printf "========================================================================\n";
+       printf "Processing file %s\n" filename;
+       printf "========================================================================\n";
        flush stdout;
        (* Extract the ocg JSON to filename.json *)
        ignore (command (!exec ^ " -ocg-list-json 'PDFTests/" ^ f ^ "' > '" ^ results_root ^ "/replaceocg/" ^ f ^ ".json'"));
@@ -698,9 +818,9 @@ let test_roundtrip_ocg_replace todo =
     (get_files todo)
 
 let go src dest testname number =
-  current_test := testname;
-  source := src;
-  destination := dest;
+  set current_test testname;
+  set source src;
+  set destination dest;
   let todo =
     match number with
     | "all" -> max_int
@@ -738,17 +858,18 @@ let foldername s =
   implode (lose (eq '-') (explode s))
 
 let alltests number =
-  iter
-    (function t ->
-       let dir = results_root ^ "/" ^ foldername t in
-       (try Unix.mkdir dir 0o777 with _ -> ());
-       go "PDFTests" dir t number)
-    testnames
+  ignore
+    (parallel_map
+      (function t ->
+         let dir = results_root ^ "/" ^ foldername t in
+         (try Unix.mkdir dir 0o777 with _ -> ());
+         go "PDFTests" dir t number)
+      testnames)
 
 let singletest name number =
   let dir = results_root ^ "/" ^ foldername name in
     (try Unix.mkdir dir 0o777 with _ -> ());
-    go !source dir name number
+    go (get source) dir name number
 
 let _ =
   ignore (Sys.command ("mkdir -p " ^ Filename.quote results_root));
