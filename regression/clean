@@ -6,3 +6,6 @@ case "$DEST" in */*) OLD="$(dirname "$DEST")/Old$(basename "$DEST")" ;; *) OLD="
 case "$OLD" in /*) ;; *) OLD="../$OLD" ;; esac
 rm -rf "$OLD"/* "$OLD"/.[!.]*
 make clean
+rm -rf exe
+rm -rf foo.diff
+rm -rf ../oldfoo ../newfoo ../controlfoo ../oldfoo.filtered ../newfoo.filtered

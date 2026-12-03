@@ -106,18 +106,27 @@ let command c =
 
 (* Map [f] over [xs] using [jobs] worker domains. Output from each task is
    captured and printed in the original order as soon as it, and all tasks
-   before it, are complete. If already inside a task, runs sequentially. *)
-let parallel_map f xs =
+   before it, are complete. Tasks for which [first] is true are started before
+   the others (use it for long tasks near the end of the list, to avoid a long
+   tail), without changing the output order. If already inside a task, runs
+   sequentially. *)
+let parallel_map ?(first = fun _ -> false) f xs =
   if jobs <= 1 || get ctx_key <> None then List.map f xs else
   let tasks = Array.of_list xs in
   let n = Array.length tasks in
   let results = Array.make n None in
+  let schedule =
+    let is = List.init n Fun.id in
+    let a, b = List.partition (fun i -> first tasks.(i)) is in
+      Array.of_list (a @ b)
+  in
   let next = Atomic.make 0 in
   let m = Mutex.create () and cond = Condition.create () in
   let rec worker () =
-    let i = Atomic.fetch_and_add next 1 in
-      if i < n then
+    let k = Atomic.fetch_and_add next 1 in
+      if k < n then
         begin
+          let i = schedule.(k) in
           let ctx = {chunks = []; fails = []} in
             set ctx_key (Some ctx);
             let r = try Ok (f tasks.(i)) with e -> Error e in
@@ -142,6 +151,43 @@ let parallel_map f xs =
     done;
     List.iter Domain.join domains;
     List.map (function Some (Ok v) -> v | Some (Error e) -> raise e | None -> assert false) (Array.to_list out)
+
+let parallel_iter ?first f xs = ignore (parallel_map ?first f xs)
+
+let foldername s =
+  implode (lose (eq '-') (explode s))
+
+(* Scratch files for the special tests go in a directory per test and per
+   file, beside the results directory (not in it, so that they are not
+   compared by the regression tester). The paths are deterministic, so that
+   the logs of two runs can be compared. *)
+let scratch_root =
+  let d = Filename.dirname results_root and b = Filename.basename results_root ^ "Scratch" in
+    if d = Filename.current_dir_name then b else Filename.concat d b
+
+let rec mkdir_p d =
+  if not (Sys.file_exists d) then
+    begin
+      mkdir_p (Filename.dirname d);
+      try Unix.mkdir d 0o777 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+    end
+
+let rec remove_tree p =
+  if Sys.is_directory p then
+    begin
+      Array.iter (fun f -> remove_tree (Filename.concat p f)) (Sys.readdir p);
+      Sys.rmdir p
+    end
+  else
+    Sys.remove p
+
+(* A fresh, empty scratch directory for file [f] of the current test. Returns
+   a function giving the path of a scratch file in it, quoted for the shell. *)
+let scratch f =
+  let d = Filename.concat scratch_root (Filename.concat (foldername (get current_test)) f) in
+    if Sys.file_exists d then remove_tree d;
+    mkdir_p d;
+    fun name -> Filename.quote (Filename.concat d name)
 
 let print_failure_summary () =
   let fs = List.rev !failures in
@@ -625,15 +671,16 @@ let self_merge todo =
       map (fun f -> "\"" ^ (get source ^ "/") ^ f ^ "\"", f) (keep ispdf files)
     in
       let fs, fs2 = split (if todo < max_int then take files todo else files) in
-        iter2
-          (fun f f2 ->
-             let line = "cp " ^ f ^ " temp.pdf" in
+        parallel_iter
+          (fun (f, f2) ->
+             let temp = scratch f2 "temp.pdf" in
+             let line = "cp " ^ f ^ " " ^ temp in
               ignore (command line);
-             let line = !exec ^ " -merge -process-struct-trees -decrypt-force temp.pdf " ^ f ^ " -o " ^ "\"" ^ get destination ^ "/" ^ f2 ^ "\"" in
+             let line = !exec ^ " -merge -process-struct-trees -decrypt-force " ^ temp ^ " " ^ f ^ " -o " ^ "\"" ^ get destination ^ "/" ^ f2 ^ "\"" in
                print_string (line ^ "\n");
                flush stderr;
                ignore (command line))
-          fs fs2
+          (combine fs fs2)
 
 let prepare_custom fn todo =
   let files = dir_listing (get source) in
@@ -641,7 +688,7 @@ let prepare_custom fn todo =
       map (fun f -> f, f) (keep ispdf files)
     in
       let files = if todo < max_int then take files todo else files in
-      List.iter (fun (filename, f) -> fn filename) files
+      parallel_iter (fun (filename, f) -> fn filename) files
 
 (* Here, todo is the name of the file to test splitting. *)
 let test_split_inner todo =
@@ -706,50 +753,52 @@ let test_roundtrip_bookmarks json todo =
   let add = if json then " -add-bookmarks-json " else " -add-bookmarks " in
   let lst = if json then " -list-bookmarks-json -preserve-actions " else " -list-bookmarks " in
   let files = get_files todo in
-    iter
+    parallel_iter
       (function (filename, f) ->
+         let s = scratch f in
+         let bar = s "bar" and bar2 = s "bar2" and out = s "out.pdf" in
          printf "Processing file %s\n" filename;
          printf "========================================================================\n";
          flush stdout;
          (* List its bookmarks to file. *)
-         ignore (command (!exec ^ " -utf8 -gs gs -gs-malformed " ^ lst ^ Filename.quote filename ^ " >bar"));
+         ignore (command (!exec ^ " -utf8 -gs gs -gs-malformed " ^ lst ^ Filename.quote filename ^ " >" ^ bar));
          (* Add those bookmarks back, copying to new pdf *)
-         ignore (command (!exec ^ " -utf8 -gs gs -gs-malformed -recrypt " ^ add ^ "bar " ^ Filename.quote filename ^ " -o out.pdf"));
-         ignore (command ("cp out.pdf " ^ Filename.quote (results_root ^ "/roundtripbookmarksjson/" ^ f)));
+         ignore (command (!exec ^ " -utf8 -gs gs -gs-malformed -recrypt " ^ add ^ bar ^ " " ^ Filename.quote filename ^ " -o " ^ out));
+         ignore (command ("cp " ^ out ^ " " ^ Filename.quote (get destination ^ "/" ^ f)));
          (* List the new bookmarks to a file *)
-         ignore (command (!exec ^ " -utf8 -gs gs -gs-malformed " ^ lst ^ " out.pdf >bar2"));
+         ignore (command (!exec ^ " -utf8 -gs gs -gs-malformed " ^ lst ^ " " ^ out ^ " >" ^ bar2));
          (* Call diff on the two files *)
-         ignore (command ("diff -u bar bar2")))
+         ignore (command ("diff -u " ^ bar ^ " " ^ bar2)))
       files
 
 (* Use the results from the jsonroundtripjson directory, and convert them to PDFs
    and write to the jsonroundtrip directory, then do it again to the second directory. *)
 let test_roundtrip_json parse_content utf8 todo =
   printf "beginning of test_roundtrip_json\n";
-  begin try Unix.mkdir (results_root ^ "/" ^ "jsonroundtrip") 0o777 with _ -> () end;
-  begin try Unix.mkdir (results_root ^ "/" ^ "jsonroundtripjson") 0o777 with _ -> () end;
-  begin try Unix.mkdir (results_root ^ "/" ^ "second") 0o777 with _ -> () end;
+  begin try Unix.mkdir (get destination ^ "/" ^ "jsonroundtrip") 0o777 with _ -> () end;
+  begin try Unix.mkdir (get destination ^ "/" ^ "jsonroundtripjson") 0o777 with _ -> () end;
+  begin try Unix.mkdir (get destination ^ "/" ^ "second") 0o777 with _ -> () end;
   let files = get_files todo in
-    iter
+    parallel_iter
       (function (filename, f) ->
          printf "JSON Round trip: processing file %s\n" filename;
          printf "========================================================================\n";
          flush stdout;
          (* Output the JSON. *)
-         let cmd = !exec ^ " " ^ (if utf8 then "-utf8" else "") ^ " -output-json -o \"" ^ results_root ^ "/jsonroundtripjson" ^ "/" ^ f ^ ".json\" " ^ Filename.quote filename ^ (if parse_content then " -output-json-parse-content-streams" else "")
+         let cmd = !exec ^ " " ^ (if utf8 then "-utf8" else "") ^ " -output-json -o \"" ^ get destination ^ "/jsonroundtripjson" ^ "/" ^ f ^ ".json\" " ^ Filename.quote filename ^ (if parse_content then " -output-json-parse-content-streams" else "")
          in
          printf "cmd: %s\n" cmd;
          ignore (command cmd);
          (* Read back in to a PDF *)
          printf "(Reading back in...)\n%!";
          let cmd =
-           !exec ^ " -j \"" ^ results_root ^ "/jsonroundtripjson/" ^ f ^ ".json\" -o \"" ^ results_root ^ "/jsonroundtrip/" ^ f ^ "\""
+           !exec ^ " -j \"" ^ get destination ^ "/jsonroundtripjson/" ^ f ^ ".json\" -o \"" ^ get destination ^ "/jsonroundtrip/" ^ f ^ "\""
          in
          printf "cmd: %s\n" cmd;
          ignore (command cmd);
          (* Output again... *)
          printf "(Second try...)\n%!";
-         let cmd = !exec ^ " " ^ (if utf8 then "-utf8" else "") ^ " -output-json -o \"" ^ results_root ^ "/second" ^ "/" ^ f ^ ".json\" " ^ (Filename.quote (results_root ^ "/jsonroundtrip/" ^ f)) ^ (if parse_content then " -output-json-parse-content-streams" else "")
+         let cmd = !exec ^ " " ^ (if utf8 then "-utf8" else "") ^ " -output-json -o \"" ^ get destination ^ "/second" ^ "/" ^ f ^ ".json\" " ^ (Filename.quote (get destination ^ "/jsonroundtrip/" ^ f)) ^ (if parse_content then " -output-json-parse-content-streams" else "")
          in
          printf "cmd: %s\n" cmd;
          ignore (command cmd);
@@ -760,38 +809,40 @@ let test_roundtrip_annotations todo =
   begin try Unix.mkdir (results_root ^ "/" ^ "removedannotations") 0o777 with _ -> () end;
   begin try Unix.mkdir (results_root ^ "/" ^ "addedannotations") 0o777 with _ -> () end;
   let files = get_files todo in
-    iter
+    parallel_iter
       (function (filename, f) ->
+         let bar = scratch f "bar" in
          printf "Processing file %s\n" filename;
          printf "========================================================================\n";
          flush stdout;
          (* Save annotations to bar *)
-         ignore (command (!exec ^ " -list-annotations-json 'PDFTests/" ^ f ^ "' >bar"));
+         ignore (command (!exec ^ " -list-annotations-json 'PDFTests/" ^ f ^ "' >" ^ bar));
          (* Remove annotations, writing to results *)
          ignore (command (!exec ^ " -remove-annotations 'PDFTests/" ^ f ^ "' -o '" ^ results_root ^ "/removedannotations/" ^ f ^ "'"));
          (* Set the annotations from the JSON *)
-         ignore (command (!exec ^ " -set-annotations bar '" ^ results_root ^ "/removedannotations/" ^ f ^ "' -o '" ^ results_root ^ "/addedannotations/" ^ f ^ "'"))
+         ignore (command (!exec ^ " -set-annotations " ^ bar ^ " '" ^ results_root ^ "/removedannotations/" ^ f ^ "' -o '" ^ results_root ^ "/addedannotations/" ^ f ^ "'"))
         )
       files
 
 let test_roundtrip_struct_tree todo =
   begin try Unix.mkdir (results_root ^ "/" ^ "replacedstructtrees") 0o777 with _ -> () end;
   let files = get_files todo in
-    iter
+    parallel_iter
       (function (filename, f) ->
+         let json = scratch f "out.json" in
          printf "Processing file %s\n" filename;
          printf "========================================================================\n";
          flush stdout;
          (* Save structure to out.json *)
-         ignore (command (!exec ^ " -extract-struct-tree 'PDFTests/" ^ f ^ "' -o out.json"));
+         ignore (command (!exec ^ " -extract-struct-tree 'PDFTests/" ^ f ^ "' -o " ^ json));
          (* Set the structure tree from the JSON *)
-         ignore (command (!exec ^ " -recrypt -replace-struct-tree out.json 'PDFTests/" ^ f ^ "' -o '" ^ results_root ^ "/replacedstructtrees/" ^ f ^ "'"))
+         ignore (command (!exec ^ " -recrypt -replace-struct-tree " ^ json ^ " 'PDFTests/" ^ f ^ "' -o '" ^ results_root ^ "/replacedstructtrees/" ^ f ^ "'"))
         )
       files
 
 let test_update todo =
   let files = get_files todo in
-    iter
+    parallel_iter
       (function (filename, f) ->
          printf "Processing file %s\n" filename;
          printf "========================================================================\n";
@@ -806,7 +857,7 @@ let test_update todo =
 
 let test_roundtrip_ocg_replace todo =
   begin try Unix.mkdir (results_root ^ "/" ^ "replaceocg") 0o777 with _ -> () end;
-  iter
+  parallel_iter
     (function (filename, f) ->
        printf "Processing file %s\n" filename;
        printf "========================================================================\n";
@@ -850,30 +901,47 @@ let go src dest testname number =
       | Some t -> testit t todo
       | None -> failwith "unknown test"
 
-(* Don't include split or merge, since they're special. *)
+(* The ordinary tests, which are run in parallel by "all". *)
 let testnames =
   map fst tests
 
-let foldername s =
-  implode (lose (eq '-') (explode s))
+(* The special tests, handled individually in [go]. They are run only by
+   -full. *)
+let specialnames =
+  ["-merge"; "-collate"; "-collate-n"; "-split"; "-split-bookmarks";
+   "-roundtrip-bookmarks"; "-roundtrip-bookmarks-json"; "-roundtrip-json";
+   "-roundtrip-json-utf8"; "-roundtrip-json-parse-content";
+   "-roundtrip-json-parse-content-utf8"; "-self-merge"; "-roundtrip-annotations";
+   "-roundtrip-struct-tree"; "-update"; "-extract-all-metadata"; "-output-image";
+   "-ocg-replace"]
 
-let alltests number =
-  ignore
-    (parallel_map
-      (function t ->
-         let dir = results_root ^ "/" ^ foldername t in
-         (try Unix.mkdir dir 0o777 with _ -> ());
-         go "PDFTests" dir t number)
-      testnames)
+let ordinarytest name number =
+  let dir = results_root ^ "/" ^ foldername name in
+    (try Unix.mkdir dir 0o777 with _ -> ());
+    go "PDFTests" dir name number
 
 let singletest name number =
   let dir = results_root ^ "/" ^ foldername name in
     (try Unix.mkdir dir 0o777 with _ -> ());
     go (get source) dir name number
 
+let alltests number =
+  parallel_iter (fun t -> ordinarytest t number) testnames
+
+(* Ordinary and special tests, all in parallel. The special tests come last in
+   the output, but are started first, since some of them are long. *)
+let fulltests number =
+  parallel_iter
+    ~first:(fun (special, _) -> special)
+    (fun (special, t) -> if special then singletest t number else ordinarytest t number)
+    (map (fun t -> (false, t)) testnames @ map (fun t -> (true, t)) specialnames)
+
 let _ =
   ignore (Sys.command ("mkdir -p " ^ Filename.quote results_root));
   begin match Sys.argv with
+  | [|_; "-full"; n|] -> fulltests n
+  | [|_; "-cpdf"; cpdfname; "-full"; n|] ->
+      exec := cpdfname; fulltests n
   | [|_; n|] -> alltests n
   | [|_; "-cpdf"; cpdfname; n|] ->
       exec := cpdfname; alltests n
@@ -884,10 +952,15 @@ let _ =
       singletest testname number
   | _ ->
      print_string "Syntax:\n\
-     cpdftest <number or \"all\">\n\
-     cpdftest testname number (single test)\n";
+     cpdftest [-cpdf exe] <number or \"all\">        (all ordinary tests)\n\
+     cpdftest [-cpdf exe] -full <number or \"all\">  (ordinary and special tests)\n\
+     cpdftest [-cpdf exe] testname <number or \"all\"> (single test)\n\
+     Exits with code 1 if any command failed.\n";
      print_string "Available tests are:\n";
-     iter (fun (t, _) -> print_string t; print_newline ()) tests; 
+     iter (fun (t, _) -> print_string t; print_newline ()) tests;
+     print_string "Special tests are:\n";
+     iter (fun t -> print_string t; print_newline ()) specialnames;
      exit 2
   end;
-  print_failure_summary ()
+  print_failure_summary ();
+  if !failures <> [] then exit 1

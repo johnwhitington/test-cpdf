@@ -6,12 +6,13 @@ cp ./hello.pdf PDFTests/
 mkdir -p "$RESULTS"
 rm -rf "$RESULTS"/* "$RESULTS"/.[!.]*
 cp README.md "$RESULTS"/
+# Scratch files of the special tests, beside the results
+rm -rf "${RESULTS%/}Scratch"
 make clean
 rm -rf foo foo2 bar bar2 out.pdf out2.pdf
 rm -rf *.ps *.zlib
 rm -rf out.json
 rm -rf temp.pdf decomp.pdf
-rm -rf oldfoo newfoo
+rm -rf oldfoo newfoo controlfoo
 rm -rf PDFTests/foo
 cd regression; ./clean
-rm -rf ../regression/foo.diff

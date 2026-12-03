@@ -21,3 +21,15 @@ Results location
 Results are written to `PDFResults` by default. To put them elsewhere:
 
 `export CPDFTEST_DEST="/Volumes/External SSD/PDFResults"`
+
+Full run
+--------
+
+`./cpdftest -full all` runs the ordinary tests and then the special ones
+(merge, split, round trips and so on), which are not included in `all`.
+`cpdftest` exits with code 1 if any command failed.
+
+Regression testing
+------------------
+
+See `regression/README.md`.
