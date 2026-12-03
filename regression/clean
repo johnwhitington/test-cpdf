@@ -1,2 +1,8 @@
-rm -rf OldPDFResults
+# Old results go in a sibling of $CPDFTEST_DEST (default PDFResults, relative
+# to the top-level directory) with "Old" prefixed to the name
+DEST="${CPDFTEST_DEST:-PDFResults}"
+DEST="${DEST%/}"
+case "$DEST" in */*) OLD="$(dirname "$DEST")/Old$(basename "$DEST")" ;; *) OLD="Old$DEST" ;; esac
+case "$OLD" in /*) ;; *) OLD="../$OLD" ;; esac
+rm -rf "$OLD"/* "$OLD"/.[!.]*
 make clean

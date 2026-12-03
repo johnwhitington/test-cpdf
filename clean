@@ -1,9 +1,11 @@
+# Results go in $CPDFTEST_DEST if set, otherwise PDFResults/
+RESULTS="${CPDFTEST_DEST:-PDFResults}"
 rm -rf .DS_Store
 rm -rf PDFTests/*
 cp ./hello.pdf PDFTests/
-rm -rf PDFResults/*
-rm -rf PDFResults/.DS_Store
-cp README.md PDFResults/
+mkdir -p "$RESULTS"
+rm -rf "$RESULTS"/* "$RESULTS"/.[!.]*
+cp README.md "$RESULTS"/
 make clean
 rm -rf foo foo2 bar bar2 out.pdf out2.pdf
 rm -rf *.ps *.zlib

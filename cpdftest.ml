@@ -5,7 +5,11 @@ let loud = true
 
 let source = ref (match Sys.getenv_opt "CPDFTEST_SOURCE" with Some x -> x | None -> "PDFTests")
 
-let destination = ref (match Sys.getenv_opt "CPDFTEST_DEST" with Some x -> x | None -> "PDFResults")
+(* Root folder for all results. Set CPDFTEST_DEST to put it elsewhere. *)
+let results_root =
+  match Sys.getenv_opt "CPDFTEST_DEST" with Some x when x <> "" -> x | _ -> "PDFResults"
+
+let destination = ref results_root
 
 let command_and_print s = (*Printf.printf "%s%!" s;*) Sys.command s
 
@@ -152,7 +156,7 @@ let tests =
     ("-decompress -jbig2dec jbig2dec", "");
    "-squeeze", ("-squeeze", "");
 
-   "-squeeze-log-to", ("-squeeze -squeeze-log-to PDFResults/squeeze_log.txt", "");
+   "-squeeze-log-to", ("-squeeze -squeeze-log-to " ^ Filename.quote (results_root ^ "/squeeze_log.txt"), "");
    (* Chapter 6: Bookmarks *)
    "-list-bookmarks",
     ("-list-bookmarks -utf8", "");
@@ -489,7 +493,7 @@ let test_merge collate todo =
         | 1 -> " -collate "
         | n -> " -collate-n " ^ string_of_int n ^ " "
         in
-          let line = !exec ^ collate ^ " -decrypt-force -merge -merge-add-bookmarks -merge-add-bookmarks-use-titles -retain-numbering " ^ filenames ^ " -o " ^ !destination ^ "/merged.pdf" in
+          let line = !exec ^ collate ^ " -decrypt-force -merge -merge-add-bookmarks -merge-add-bookmarks-use-titles -retain-numbering " ^ filenames ^ " -o \"" ^ !destination ^ "/merged.pdf\"" in
             print_string (line ^ "\n");
             flush stderr;
             ignore (command line)
@@ -591,7 +595,7 @@ let test_roundtrip_bookmarks json todo =
          ignore (command (!exec ^ " -utf8 -gs gs -gs-malformed " ^ lst ^ Filename.quote filename ^ " >bar"));
          (* Add those bookmarks back, copying to new pdf *)
          ignore (command (!exec ^ " -utf8 -gs gs -gs-malformed -recrypt " ^ add ^ "bar " ^ Filename.quote filename ^ " -o out.pdf"));
-         ignore (command ("cp out.pdf " ^ Filename.quote ("PDFResults/roundtripbookmarksjson/" ^ f)));
+         ignore (command ("cp out.pdf " ^ Filename.quote (results_root ^ "/roundtripbookmarksjson/" ^ f)));
          (* List the new bookmarks to a file *)
          ignore (command (!exec ^ " -utf8 -gs gs -gs-malformed " ^ lst ^ " out.pdf >bar2"));
          (* Call diff on the two files *)
@@ -602,9 +606,9 @@ let test_roundtrip_bookmarks json todo =
    and write to the jsonroundtrip directory, then do it again to the second directory. *)
 let test_roundtrip_json parse_content utf8 todo =
   Printf.printf "beginning of test_roundtrip_json\n";
-  begin try Unix.mkdir ("PDFResults" ^ "/" ^ "jsonroundtrip") 0o777 with _ -> () end;
-  begin try Unix.mkdir ("PDFResults" ^ "/" ^ "jsonroundtripjson") 0o777 with _ -> () end;
-  begin try Unix.mkdir ("PDFResults" ^ "/" ^ "second") 0o777 with _ -> () end;
+  begin try Unix.mkdir (results_root ^ "/" ^ "jsonroundtrip") 0o777 with _ -> () end;
+  begin try Unix.mkdir (results_root ^ "/" ^ "jsonroundtripjson") 0o777 with _ -> () end;
+  begin try Unix.mkdir (results_root ^ "/" ^ "second") 0o777 with _ -> () end;
   let files = get_files todo in
     iter
       (function (filename, f) ->
@@ -612,20 +616,20 @@ let test_roundtrip_json parse_content utf8 todo =
          Printf.printf "========================================================================\n";
          flush stdout;
          (* Output the JSON. *)
-         let cmd = !exec ^ " " ^ (if utf8 then "-utf8" else "") ^ " -output-json -o \"PDFResults/jsonroundtripjson" ^ "/" ^ f ^ ".json\" " ^ Filename.quote filename ^ (if parse_content then " -output-json-parse-content-streams" else "")
+         let cmd = !exec ^ " " ^ (if utf8 then "-utf8" else "") ^ " -output-json -o \"" ^ results_root ^ "/jsonroundtripjson" ^ "/" ^ f ^ ".json\" " ^ Filename.quote filename ^ (if parse_content then " -output-json-parse-content-streams" else "")
          in
          Printf.printf "cmd: %s\n" cmd;
          ignore (command cmd);
          (* Read back in to a PDF *)
          Printf.printf "(Reading back in...)\n%!";
          let cmd =
-           !exec ^ " -j \"PDFResults/jsonroundtripjson/" ^ f ^ ".json\" -o \"PDFResults/jsonroundtrip/" ^ f ^ "\""
+           !exec ^ " -j \"" ^ results_root ^ "/jsonroundtripjson/" ^ f ^ ".json\" -o \"" ^ results_root ^ "/jsonroundtrip/" ^ f ^ "\""
          in
          Printf.printf "cmd: %s\n" cmd;
          ignore (command cmd);
          (* Output again... *)
          Printf.printf "(Second try...)\n%!";
-         let cmd = !exec ^ " " ^ (if utf8 then "-utf8" else "") ^ " -output-json -o \"PDFResults/second" ^ "/" ^ f ^ ".json\" " ^ (Filename.quote ("PDFResults/jsonroundtrip/" ^ f)) ^ (if parse_content then " -output-json-parse-content-streams" else "")
+         let cmd = !exec ^ " " ^ (if utf8 then "-utf8" else "") ^ " -output-json -o \"" ^ results_root ^ "/second" ^ "/" ^ f ^ ".json\" " ^ (Filename.quote (results_root ^ "/jsonroundtrip/" ^ f)) ^ (if parse_content then " -output-json-parse-content-streams" else "")
          in
          Printf.printf "cmd: %s\n" cmd;
          ignore (command cmd);
@@ -633,8 +637,8 @@ let test_roundtrip_json parse_content utf8 todo =
       files
 
 let test_roundtrip_annotations todo =
-  begin try Unix.mkdir ("PDFResults" ^ "/" ^ "removedannotations") 0o777 with _ -> () end;
-  begin try Unix.mkdir ("PDFResults" ^ "/" ^ "addedannotations") 0o777 with _ -> () end;
+  begin try Unix.mkdir (results_root ^ "/" ^ "removedannotations") 0o777 with _ -> () end;
+  begin try Unix.mkdir (results_root ^ "/" ^ "addedannotations") 0o777 with _ -> () end;
   let files = get_files todo in
     iter
       (function (filename, f) ->
@@ -644,14 +648,14 @@ let test_roundtrip_annotations todo =
          (* Save annotations to bar *)
          ignore (command (!exec ^ " -list-annotations-json 'PDFTests/" ^ f ^ "' >bar"));
          (* Remove annotations, writing to results *)
-         ignore (command (!exec ^ " -remove-annotations 'PDFTests/" ^ f ^ "' -o 'PDFResults/removedannotations/" ^ f ^ "'"));
+         ignore (command (!exec ^ " -remove-annotations 'PDFTests/" ^ f ^ "' -o '" ^ results_root ^ "/removedannotations/" ^ f ^ "'"));
          (* Set the annotations from the JSON *)
-         ignore (command (!exec ^ " -set-annotations bar 'PDFResults/removedannotations/" ^ f ^ "' -o 'PDFResults/addedannotations/" ^ f ^ "'"))
+         ignore (command (!exec ^ " -set-annotations bar '" ^ results_root ^ "/removedannotations/" ^ f ^ "' -o '" ^ results_root ^ "/addedannotations/" ^ f ^ "'"))
         )
       files
 
 let test_roundtrip_struct_tree todo =
-  begin try Unix.mkdir ("PDFResults" ^ "/" ^ "replacedstructtrees") 0o777 with _ -> () end;
+  begin try Unix.mkdir (results_root ^ "/" ^ "replacedstructtrees") 0o777 with _ -> () end;
   let files = get_files todo in
     iter
       (function (filename, f) ->
@@ -661,7 +665,7 @@ let test_roundtrip_struct_tree todo =
          (* Save structure to out.json *)
          ignore (command (!exec ^ " -extract-struct-tree 'PDFTests/" ^ f ^ "' -o out.json"));
          (* Set the structure tree from the JSON *)
-         ignore (command (!exec ^ " -recrypt -replace-struct-tree out.json 'PDFTests/" ^ f ^ "' -o 'PDFResults/replacedstructtrees/" ^ f ^ "'"))
+         ignore (command (!exec ^ " -recrypt -replace-struct-tree out.json 'PDFTests/" ^ f ^ "' -o '" ^ results_root ^ "/replacedstructtrees/" ^ f ^ "'"))
         )
       files
 
@@ -673,24 +677,24 @@ let test_update todo =
          Printf.printf "========================================================================\n";
          flush stdout;
          (* Copy to output directory *)
-         let a = command ("cp 'PDFTests/" ^ f ^ "' 'PDFResults/update/" ^ f ^ "'") in
+         let a = command ("cp 'PDFTests/" ^ f ^ "' '" ^ results_root ^ "/update/" ^ f ^ "'") in
            Printf.printf "cp exit code %i\n" a;
          (* Update in place in output directory. *)
-         let b = command (!exec ^ " 'PDFResults/update/" ^ f ^ "' -rotate 90 -recrypt -update " ^ " -o " ^ " 'PDFResults/update/" ^ f ^ "'") in
+         let b = command (!exec ^ " '" ^ results_root ^ "/update/" ^ f ^ "' -rotate 90 -recrypt -update " ^ " -o " ^ " '" ^ results_root ^ "/update/" ^ f ^ "'") in
            Printf.printf "cpdf exit code %i\n" b)
       files
 
 let test_roundtrip_ocg_replace todo =
-  begin try Unix.mkdir ("PDFResults" ^ "/" ^ "replaceocg") 0o777 with _ -> () end;
+  begin try Unix.mkdir (results_root ^ "/" ^ "replaceocg") 0o777 with _ -> () end;
   iter
     (function (filename, f) ->
        Printf.printf "Processing file %s\n" filename;
        Printf.printf "========================================================================\n";
        flush stdout;
        (* Extract the ocg JSON to filename.json *)
-       ignore (command (!exec ^ " -ocg-list-json 'PDFTests/" ^ f ^ "' > 'PDFResults/replaceocg/" ^ f ^ ".json'"));
+       ignore (command (!exec ^ " -ocg-list-json 'PDFTests/" ^ f ^ "' > '" ^ results_root ^ "/replaceocg/" ^ f ^ ".json'"));
        (* Run replace and output to filename.json.pdf *)
-       ignore (command (!exec ^ " -ocg-replace 'PDFResults/replaceocg/" ^ f ^ ".json'" ^ " 'PDFTests/" ^ f ^ "' -o 'PDFResults/replaceocg/" ^ f ^ ".json.pdf'")))
+       ignore (command (!exec ^ " -ocg-replace '" ^ results_root ^ "/replaceocg/" ^ f ^ ".json'" ^ " 'PDFTests/" ^ f ^ "' -o '" ^ results_root ^ "/replaceocg/" ^ f ^ ".json.pdf'")))
     (get_files todo)
 
 let go src dest testname number =
@@ -736,17 +740,18 @@ let foldername s =
 let alltests number =
   iter
     (function t ->
-       let dir = "PDFResults/" ^ foldername t in
+       let dir = results_root ^ "/" ^ foldername t in
        (try Unix.mkdir dir 0o777 with _ -> ());
        go "PDFTests" dir t number)
     testnames
 
 let singletest name number =
-  let dir = "PDFResults/" ^ foldername name in
+  let dir = results_root ^ "/" ^ foldername name in
     (try Unix.mkdir dir 0o777 with _ -> ());
     go !source dir name number
 
 let _ =
+  ignore (Sys.command ("mkdir -p " ^ Filename.quote results_root));
   begin match Sys.argv with
   | [|_; n|] -> alltests n
   | [|_; "-cpdf"; cpdfname; n|] ->
