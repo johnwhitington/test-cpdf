@@ -265,7 +265,12 @@ let tests =
    "-change-id", ("-change-id", "");
    "-remove-id", ("-remove-id", "");
    "-l", ("-l", "");
-   "-l2", ("-cpdflin /usr/local/bin/cpdflin -l", "");
+   "-keep-l", ("-keep-l", "");
+   "-l-objstm", ("-l -create-objstm -no-preserve-objstm", "");
+   "-l-decompress", ("-l -decompress", "");
+   "-l-decrypt-force", ("-l -decrypt-force", "");
+   "-l-encrypt-128", ("-l -encrypt 128bit owner \"\"", "");
+   "-l-encrypt-aes-256", ("-l -encrypt AES256 owner \"\"", "");
    "-args", ("-args args.txt", "");
    "-args-json", ("-args-json args.json", "");
    "AND", ("", "-add-text \"FOO\" AND -add-text \"BAR\"");
@@ -868,6 +873,59 @@ let test_roundtrip_ocg_replace todo =
        ignore (command (!exec ^ " -ocg-replace '" ^ results_root ^ "/replaceocg/" ^ f ^ ".json'" ^ " 'PDFTests/" ^ f ^ "' -o '" ^ results_root ^ "/replaceocg/" ^ f ^ ".json.pdf'")))
     (get_files todo)
 
+(* Transcode all 1bpp images to CCITT G4, then G3, then G4 again. After each
+   step, render every page with mutool and check the result is identical to a
+   render of the original (rewritten once by cpdf, so that differences due
+   only to reading and writing a malformed file are not counted). *)
+let test_roundtrip_ccitt todo =
+  let files = get_files todo in
+    parallel_iter
+      (function (filename, f) ->
+         let s = scratch f in
+         printf "Processing file %s\n" filename;
+         printf "========================================================================\n";
+         flush stdout;
+         let render pdf prefix =
+           ignore (command ("mutool draw -q -r 40 -o " ^ s (prefix ^ "%d.pgm") ^ " " ^ pdf))
+         in
+         let compare prefix =
+           ignore (command ("cd " ^ s "" ^ " && for p in base*.pgm; do cmp \"$p\" \"" ^ prefix ^ "${p#base}\" || exit 1; done"))
+         in
+         ignore (command (!exec ^ " -decrypt-force " ^ Filename.quote filename ^ " -o " ^ s "base.pdf"));
+         render (s "base.pdf") "base";
+         ignore
+           (fold_left
+             (fun input (method_, name) ->
+                let output = s (name ^ ".pdf") in
+                  ignore (command (!exec ^ " -decrypt-force -process-images -process-images-info -1bpp-method " ^ method_ ^ " -jbig2dec jbig2dec -pixel-threshold 0 -length-threshold 0 " ^ input ^ " -o " ^ output));
+                  render output name;
+                  compare name;
+                  output)
+             (s "base.pdf")
+             ["CCITTG4", "g4a"; "CCITT", "g3"; "CCITTG4", "g4b"]);
+         ignore (command ("cp " ^ s "g4b.pdf" ^ " " ^ Filename.quote (get destination ^ "/" ^ f))))
+      files
+
+(* Linearize each file (plain, and with object streams), and check the result
+   with qpdf --check-linearization. qpdf exits with 3 for warnings, which is
+   how it reports most hint table problems, so these count as failures too. *)
+let test_check_linearization todo =
+  let files = get_files todo in
+    parallel_iter
+      (function (filename, f) ->
+         let s = scratch f in
+         printf "Processing file %s\n" filename;
+         printf "========================================================================\n";
+         flush stdout;
+         iter
+           (fun (opts, name) ->
+              let output = s (name ^ ".pdf") in
+                if command (!exec ^ " -decrypt-force " ^ opts ^ " " ^ Filename.quote filename ^ " -o " ^ output) = 0 then
+                  ignore (command ("qpdf --check-linearization " ^ output)))
+           ["-l", "lin"; "-l -create-objstm -no-preserve-objstm", "linobjstm"];
+         ignore (command ("cp " ^ s "lin.pdf" ^ " " ^ Filename.quote (get destination ^ "/" ^ f))))
+      files
+
 let go src dest testname number =
   set current_test testname;
   set source src;
@@ -896,6 +954,8 @@ let go src dest testname number =
     | "-extract-all-metadata" -> test_extract_all_metadata todo
     | "-output-image" -> test_output_image todo
     | "-ocg-replace" -> test_roundtrip_ocg_replace todo
+    | "-roundtrip-ccitt" -> test_roundtrip_ccitt todo
+    | "-check-linearization" -> test_check_linearization todo
     | _ ->
       match lookup testname tests with
       | Some t -> testit t todo
@@ -913,7 +973,7 @@ let specialnames =
    "-roundtrip-json-utf8"; "-roundtrip-json-parse-content";
    "-roundtrip-json-parse-content-utf8"; "-self-merge"; "-roundtrip-annotations";
    "-roundtrip-struct-tree"; "-update"; "-extract-all-metadata"; "-output-image";
-   "-ocg-replace"]
+   "-ocg-replace"; "-roundtrip-ccitt"; "-check-linearization"]
 
 let ordinarytest name number =
   let dir = results_root ^ "/" ^ foldername name in
