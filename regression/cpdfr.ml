@@ -44,8 +44,7 @@ let oldresults =
     location (if d = Filename.current_dir_name then "Old" ^ b else Filename.concat d ("Old" ^ b))
 
 (* Symlink through which both executables are run. Relative to the top level
-   directory, where cpdftest runs. Must not contain spaces, since cpdftest
-   does not quote the executable name. *)
+   directory, where cpdftest runs. *)
 let link_dir = "exe"
 let link = Filename.concat link_dir "cpdf"
 let link_from_top = Filename.concat "regression" link
