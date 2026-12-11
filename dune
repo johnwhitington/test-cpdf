@@ -10,6 +10,11 @@
  ; Match the Makefile: just -g, without dune's dev-profile warnings-as-errors
  (flags (-g))
  (ocamlopt_flags (:standard -g))
- (link_flags (-g))
- ; Copy the built executable to the project root, as the Makefile does
- (promote (until-clean)))
+ (link_flags (-g)))
+
+; Copy the built executable to the project root as ./cpdftest, as the Makefile does
+(rule
+ (target cpdftest)
+ (deps cpdftest.exe)
+ (action (copy cpdftest.exe cpdftest))
+ (mode (promote (until-clean))))
