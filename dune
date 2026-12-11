@@ -1,0 +1,15 @@
+; Build the cpdf test harness (equivalent of the Makefile / OCamlMakefile setup)
+
+; Don't scan the large test-data directories. regression/ has its own Makefile.
+(dirs :standard \ PDFTests PDFResults fonts idir images regression)
+
+(executable
+ (name cpdftest)
+ (modes native)
+ (libraries unix camlpdf)
+ ; Match the Makefile: just -g, without dune's dev-profile warnings-as-errors
+ (flags (-g))
+ (ocamlopt_flags (:standard -g))
+ (link_flags (-g))
+ ; Copy the built executable to the project root, as the Makefile does
+ (promote (until-clean)))
