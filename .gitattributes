@@ -1,0 +1,14 @@
+# Shell scripts and Makefiles must keep LF endings, even with core.autocrlf
+copyfiles text eol=lf
+clean text eol=lf
+regression/clean text eol=lf
+regression/reset text eol=lf
+Makefile text eol=lf
+OCamlMakefile text eol=lf
+
+# Binary files: never convert line endings (PDFs rely on byte offsets)
+*.pdf binary
+*.PDF binary
+*.ttf binary
+*.jpg binary
+*.png binary
